@@ -181,7 +181,7 @@ async function sendNotificationsInBatches(messages, campaignType) {
   
   while (messages.length) {
     const batch = messages.splice(0, 500);
-    const response = await admin.messaging().sendAll(batch);
+    const response = await admin.messaging().sendEach(batch);
     
     totalSent += response.successCount;
     totalFailed += response.failureCount;
@@ -371,6 +371,22 @@ exports.weeklyDigest = onSchedule(
   { schedule: '0 10 * * 0', timeZone: 'America/New_York' }, // Sundays at 10 AM
   async () => {
     try {
+      const adminConfig = await getAdminNotificationConfig();
+      const digestConfig = adminConfig?.weeklyDigest || {};
+
+      // Kill switch: set admin/notificationConfig.weeklyDigest.enabled = false to stop the digest
+      if (digestConfig.enabled === false) {
+        logger.info('Weekly digest disabled by admin');
+        return;
+      }
+
+      // Test mode: when admin/notificationConfig.weeklyDigest.testUserIds is a non-empty
+      // array of user IDs, the digest goes only to those users.
+      const testUserIds = Array.isArray(digestConfig.testUserIds) ? digestConfig.testUserIds : [];
+      if (testUserIds.length > 0) {
+        logger.info(`Weekly digest in test mode for ${testUserIds.length} user(s)`);
+      }
+
       const snap = await db
         .collection('users')
         .where('notificationSettings.weeklyDigestEnabled', '==', true)
@@ -379,8 +395,9 @@ exports.weeklyDigest = onSchedule(
       const messages = [];
       
       snap.forEach(doc => {
-        const { pushToken } = doc.data();
+        const { pushToken, uid } = doc.data();
         if (!pushToken) return;
+        if (testUserIds.length > 0 && !testUserIds.includes(doc.id) && !testUserIds.includes(uid)) return;
 
         messages.push({
           token: pushToken,
@@ -398,8 +415,10 @@ exports.weeklyDigest = onSchedule(
       });
 
       if (messages.length > 0) {
-        const response = await admin.messaging().sendAll(messages);
-        logger.info(`Weekly digest sent. Success: ${response.successCount}, Failures: ${response.failureCount}`);
+        // sendEach (via sendNotificationsInBatches) replaces sendAll, whose batch API Google shut down
+        await sendNotificationsInBatches(messages, testUserIds.length > 0 ? 'weekly_digest_test' : 'weekly_digest');
+      } else {
+        logger.info('Weekly digest: no recipients');
       }
     } catch (error) {
       logger.error('Error in weeklyDigest:', error);
